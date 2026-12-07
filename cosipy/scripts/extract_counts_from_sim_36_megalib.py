@@ -129,6 +129,8 @@ while True:
         break
     M.SetOwnership(Event, True)
     
+    
+    
     event_number = event_number +1
     
     if Event.GetNIAs() > 0:
@@ -143,9 +145,19 @@ while True:
                 y=pos.Y()
                 z=pos.Z()
                 
+                
+                
                 detector_object = Geometry.GetDetector(pos)
 
                 if not detector_object:
+                    sequence = Geometry.GetVolumeSequence(pos)
+                    if not sequence or sequence.GetNVolumes() < 1:
+                        continue
+                    volume = sequence.GetVolumeAt(sequence.GetNVolumes() - 1)
+                    if not volume:
+                        continue
+                    print(Event.GetID())
+                    print(volume.GetName())
                     print(f"Detector not found at position: {x} {y} {z}")
                     sys.exit(1)
 
