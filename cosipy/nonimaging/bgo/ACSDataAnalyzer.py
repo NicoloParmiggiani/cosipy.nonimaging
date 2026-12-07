@@ -14,6 +14,16 @@ Pipeline of ``ACSDataAnalyzer.extract_source_data_from_fits``:
 5. On every panel, sum observed (S+B) and background (B) counts of those bins.
 
 With ``debug=True`` every step prints a short summary and draws one figure.
+
+Likelihood (``ACSDataAnalyzer(likelihood=...)``):
+     poisson   (default) Bayesian Blocks of bc-tools, Poisson background fit,
+               SNR = (d - b) / sqrt(b), Li & Ma significance.
+     gaussian  for a background with Gaussian noise. The noise sigma of every
+               bin is estimated from the data (``sigma_method``), then:
+               Bayesian Blocks of gdt-core with ``likelihood='gaussian'``,
+               background fitted with ``PolynomialGaussian`` (weights 1/sigma^2),
+               SNR and significance = (d - b) / sqrt(sum of sigma^2).
+               Requires the gdt-core version with the Gaussian mode.
 """
 
 import matplotlib.pyplot as plt
@@ -32,6 +42,7 @@ _PANEL_INDEX = {p: i for i, p in enumerate(PANEL_NAMES)}
 _ACS_TIME_UNIX_EPOCH = 1735689600.184
 
 BIN_METHODS = ("t90", "snr_threshold", "greedy")
+LIKELIHOODS = ("poisson", "gaussian")
 
 # Style of the debug figures.
 _LC_STYLE = {"color": "blue", "lw": 2}
@@ -47,33 +58,46 @@ def counts_snr(d, b):
         return np.where(b > 0, (d - b) / np.sqrt(b), 0.0)
 
 
+def _snr_var(d, b, var):
+    """(d - b) / sqrt(var), with var the background-only variance. Zero where var <= 0."""
+    d = np.asarray(d, dtype=float)
+    b = np.asarray(b, dtype=float)
+    var = np.asarray(var, dtype=float)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return np.where(var > 0, (d - b) / np.sqrt(var), 0.0)
+
+
 def _bins_overlapping(lc, window):
     """Bins whose interval overlaps [tstart, tstop]."""
     return (lc.hi_edges > window[0]) & (lc.lo_edges < window[1])
 
 
-def _select_greedy(d, b, in_window):
+def _select_greedy(d, b, in_window, var=None):
     """Add window bins by decreasing SNR, stop when the cumulative SNR drops.
 
     A positive-SNR bin can still lower the cumulative SNR, because the
     background it adds grows the denominator. If no bin is kept, the
-    brightest bin of the window is used.
+    brightest bin of the window is used. ``var`` is the background variance
+    of each bin (default: ``b``, Poisson).
     """
-    snr = counts_snr(d, b)
+    if var is None:
+        var = b
+    snr = _snr_var(d, b, var)
     order = np.flatnonzero(in_window)
     order = order[np.argsort(-snr[order])]
     order = order[snr[order] > 0]
 
     selected = []
-    d_sum = b_sum = 0.0
+    d_sum = b_sum = var_sum = 0.0
     snr_sum = -np.inf
     for i in order:
-        snr_new = counts_snr(d_sum + d[i], b_sum + b[i])
+        snr_new = _snr_var(d_sum + d[i], b_sum + b[i], var_sum + var[i])
         if snr_new < snr_sum:
             break
         selected.append(i)
         d_sum += d[i]
         b_sum += b[i]
+        var_sum += var[i]
         snr_sum = snr_new
 
     if not selected and np.any(in_window):
@@ -102,7 +126,46 @@ def _li_ma_significance(lc, t90_window):
 
 
 class ACSDataAnalyzer:
-    """Run the pipeline described in the module docstring."""
+    """Run the pipeline described in the module docstring.
+
+    Args:
+        likelihood: "poisson" (default, original behaviour) or "gaussian".
+        sigma_method: Gaussian only. How the noise sigma of each bin is
+            estimated by ``gdt.core.temporal.estimate_gaussian_uncertainty``:
+            "mad" (whole light curve, robust) or "window" (background-only
+            window given by ``sigma_time_range``).
+        sigma_time_range: Gaussian only, with sigma_method="window":
+            (tstart, tstop) in seconds from the start of the light curve,
+            e.g. (0, 28) for the first 28 s. The same window is then valid
+            for every FITS file, whatever its absolute TIME.
+        bb_kwargs: Gaussian only. Extra arguments of gdt-core
+            ``compute_bayesian_blocks``, e.g. ``{"min_significance": 3}``,
+            ``{"refit_sigma": True}``, ``{"truncated": "end"}``.
+    """
+
+    def __init__(self, likelihood="poisson", sigma_method="mad",
+                 sigma_time_range=None, bb_kwargs=None):
+        if likelihood not in LIKELIHOODS:
+            raise ValueError(f"likelihood must be one of: {', '.join(LIKELIHOODS)}")
+        if likelihood == "poisson" and bb_kwargs:
+            raise ValueError("bb_kwargs is only supported with likelihood='gaussian'")
+        self.likelihood = likelihood
+        self.sigma_method = sigma_method
+        self.sigma_time_range = sigma_time_range
+        self.bb_kwargs = dict(bb_kwargs or {})
+
+    def _estimate_sigma(self, lc):
+        """Gaussian noise sigma (counts) of every bin of a light curve."""
+        from gdt.core.temporal import estimate_gaussian_uncertainty
+        time_range = None
+        if self.sigma_time_range is not None:
+            # Relative to the start of the light curve -> absolute TIME
+            t_start = lc.lo_edges[0]
+            time_range = (t_start + self.sigma_time_range[0],
+                          t_start + self.sigma_time_range[1])
+        return estimate_gaussian_uncertainty(
+            lc, method=self.sigma_method, time_range=time_range,
+        )
 
     # ------------------------------------------------------------------
     # Pipeline
@@ -179,10 +242,21 @@ class ACSDataAnalyzer:
         if debug:
             self._debug_light_curves(light_curves)
 
+        gaussian = self.likelihood == "gaussian"
+
         # 2. Bayesian Blocks on the sum: signal window, and the T90 inside it.
         try:
-            bb = BayesianBlocksLightcurve(lc_sum)
-            bb.compute_bayesian_blocks(p0=p0)
+            if gaussian:
+                from gdt.core.temporal import BayesianBlocksLightcurve as GaussianBB
+                sigma_sum = self._estimate_sigma(lc_sum)
+                lc_bb = TimeBins(d, first.lo_edges, first.hi_edges, first.exposure,
+                                 count_uncerts=sigma_sum)
+                bb = GaussianBB(lc_bb, likelihood="gaussian")
+                bb.compute_bayesian_blocks(p0=p0, **self.bb_kwargs)
+            else:
+                sigma_sum = None
+                bb = BayesianBlocksLightcurve(lc_sum)
+                bb.compute_bayesian_blocks(p0=p0)
             t90 = bb.duration(quantile=0.9)
             t90_err = bb.duration_error(0.9, nsamples=100)
             t90_window = tuple(float(t) for t in bb.quantile_range(quantile=0.9))
@@ -191,38 +265,53 @@ class ACSDataAnalyzer:
             print(f"WARNING: Bayesian blocks failed on the summed light curve: {exc}")
             return None
         if debug:
+            if gaussian:
+                print(f"[2] Gaussian likelihood: noise sigma of the summed light curve "
+                      f"{np.median(sigma_sum):.2f} counts/bin ({self.sigma_method}), "
+                      f"sqrt(median counts) = {np.sqrt(np.median(d)):.2f}")
             self._debug_bayesian_blocks(lc_sum, bb, t90, t90_err, t90_window, signal_window)
 
         # 3. Background of every panel. The whole signal window is excluded,
         #    not only the T90, so the burst tails do not enter the fit.
         try:
             bkg_fits = {
-                p: self.fit_background(lc, signal_window, bkg_buffer, bkg_order)
+                p: self.fit_background(
+                    lc, signal_window, bkg_buffer, bkg_order,
+                    sigma=self._estimate_sigma(lc) if gaussian else None,
+                )
                 for p, lc in light_curves.items()
             }
-        except RuntimeError as exc:
+        except (RuntimeError, ValueError) as exc:
             print(f"WARNING: background fit failed: {exc}")
             return None
         b = sum(fit["bkg_counts"] for fit in bkg_fits.values())
         if debug:
             self._debug_background(light_curves, bkg_fits, signal_window, bkg_buffer)
 
+        # Background-only variance of each summed bin, used by the SNR:
+        # Poisson b, or the Gaussian noise sigma^2 of the summed light curve.
+        var = sigma_sum**2 if gaussian else b
+
         # 4. Bins chosen once, on the summed d and b.
         if bin_method == "t90":
             selected = np.flatnonzero(_bins_overlapping(lc_sum, t90_window))
         elif bin_method == "snr_threshold":
             in_signal = _bins_overlapping(lc_sum, signal_window)
-            selected = np.flatnonzero(in_signal & (counts_snr(d, b) > snr_threshold))
+            selected = np.flatnonzero(in_signal & (_snr_var(d, b, var) > snr_threshold))
             if selected.size == 0:
                 print(f"WARNING: no bin has SNR > {snr_threshold}. Panel counts will be zero.")
         else:
-            selected = _select_greedy(d, b, _bins_overlapping(lc_sum, signal_window))
-        snr = float(counts_snr(d[selected].sum(), b[selected].sum()))
-        significance = _li_ma_significance(lc_sum, t90_window)
+            selected = _select_greedy(d, b, _bins_overlapping(lc_sum, signal_window), var)
+        snr = float(_snr_var(d[selected].sum(), b[selected].sum(), var[selected].sum()))
+        if gaussian:
+            in_t90 = _bins_overlapping(lc_sum, t90_window)
+            significance = float(_snr_var(d[in_t90].sum(), b[in_t90].sum(), var[in_t90].sum()))
+        else:
+            significance = _li_ma_significance(lc_sum, t90_window)
         if debug:
             self._debug_selection(
                 lc_sum, b, selected, snr, significance, bin_method, snr_threshold,
-                t90_window, signal_window,
+                t90_window, signal_window, var,
             )
 
         # 5. The same bins on every panel.
@@ -243,6 +332,8 @@ class ACSDataAnalyzer:
             "bkg_fits": bkg_fits,
             "d": d,
             "b": b,
+            "likelihood": self.likelihood,
+            "sigma": sigma_sum,
             "bin_method": bin_method,
             "snr_threshold": snr_threshold if bin_method == "snr_threshold" else None,
             "selected_bins": selected,
@@ -252,11 +343,13 @@ class ACSDataAnalyzer:
             "b_counts": b_counts,
         }
 
-    def fit_background(self, lc, signal_window, buffer=0.0, order=2):
+    def fit_background(self, lc, signal_window, buffer=0.0, order=2, sigma=None):
         """Polynomial fit of the bins fully outside the signal window +/- buffer.
 
         ``bkg_rate`` and ``bkg_counts`` are the model evaluated on every bin,
-        ``mask_bkg`` marks the bins used in the fit.
+        ``mask_bkg`` marks the bins used in the fit. If ``sigma`` (Gaussian
+        noise of every bin, in counts) is given, the fit is a weighted least
+        squares with ``PolynomialGaussian`` instead of the Poisson ``Polynomial``.
         """
         excl_start = signal_window[0] - buffer
         excl_stop = signal_window[1] + buffer
@@ -266,18 +359,29 @@ class ACSDataAnalyzer:
                 f"Too few background bins ({mask_bkg.sum()}) for a polynomial of order {order}"
             )
 
-        model = Polynomial(
-            counts=lc.counts[mask_bkg][:, np.newaxis],
-            tstart=lc.lo_edges[mask_bkg],
-            tstop=lc.hi_edges[mask_bkg],
-            exposure=lc.exposure[mask_bkg],
-        )
+        if sigma is None:
+            model = Polynomial(
+                counts=lc.counts[mask_bkg][:, np.newaxis],
+                tstart=lc.lo_edges[mask_bkg],
+                tstop=lc.hi_edges[mask_bkg],
+                exposure=lc.exposure[mask_bkg],
+            )
+        else:
+            from gdt.core.background.binned import PolynomialGaussian
+            model = PolynomialGaussian(
+                counts=np.asarray(lc.counts, dtype=float)[mask_bkg][:, np.newaxis],
+                tstart=lc.lo_edges[mask_bkg],
+                tstop=lc.hi_edges[mask_bkg],
+                exposure=lc.exposure[mask_bkg],
+                count_uncerts=np.asarray(sigma, dtype=float)[mask_bkg][:, np.newaxis],
+            )
         model.fit(order=order)
         # interpolate() returns a rate of shape (N, 1).
         bkg_rate, _ = model.interpolate(tstart=lc.lo_edges, tstop=lc.hi_edges)
         bkg_rate = np.squeeze(bkg_rate)
         return {
             "model": model,
+            "sigma": sigma,
             "mask_bkg": mask_bkg,
             "bkg_rate": bkg_rate,
             "bkg_counts": bkg_rate * lc.exposure,
@@ -334,16 +438,19 @@ class ACSDataAnalyzer:
         _show(fig)
 
     def _debug_selection(self, lc_sum, b, selected, snr, significance, bin_method,
-                         snr_threshold, t90_window, signal_window):
+                         snr_threshold, t90_window, signal_window, var=None):
         rule = f"{bin_method} (SNR > {snr_threshold})" if bin_method == "snr_threshold" else bin_method
         d_sel = lc_sum.counts[selected].sum()
         b_sel = b[selected].sum()
         print(f"[4] Bin selection on the summed light curve: {rule}")
         print(f"    {selected.size} bins, indices {selected.tolist()}")
         print(f"    d = {d_sel:.1f}, b = {b_sel:.1f}, SNR = {snr:.2f}")
-        print(f"    Li & Ma significance in the T90: {significance:.2f}")
+        if self.likelihood == "gaussian":
+            print(f"    Gaussian significance in the T90: {significance:.2f}")
+        else:
+            print(f"    Li & Ma significance in the T90: {significance:.2f}")
         # sum_s is the observed counts (S+B), sum_b the background, both summed over panels.
-        bin_snr = counts_snr(lc_sum.counts, b)
+        bin_snr = _snr_var(lc_sum.counts, b, b if var is None else var)
         print(f"    {'time':>12}{'sum_s':>12}{'sum_b':>12}{'SNR':>10}")
         for i in selected:
             print(f"    {lc_sum.centroids[i]:>12.3f}{lc_sum.counts[i]:>12.1f}"
