@@ -182,6 +182,8 @@ class ACSDataAnalyzer:
         bkg_order=2,
         debug=False,
         plot_change_points=True,
+        start_time=None,
+        trigger_time=None,
     ):
         """Run the whole pipeline on one FITS file.
 
@@ -193,11 +195,20 @@ class ACSDataAnalyzer:
         ``plot_change_points``: with ``debug=True``, draw a line at every
         Bayesian-block change point in the Bayesian Blocks figure. False keeps
         the blocks and drops the lines.
+
+        ``start_time``: with ``debug=True``, Unix time (s) used as T0 of the
+        plots, which are then centered on it. If None, T0 is the T90 center
+        (light-curve center for the per-panel figures).
+
+        ``trigger_time``: with ``debug=True``, Unix time (s) drawn as a green
+        dashed vertical line in every time plot. None draws nothing.
         """
         light_curves = self.read_fits(fits_path, panels)
+        t0 = None if start_time is None else float(start_time) - _ACS_TIME_UNIX_EPOCH
+        trigger = None if trigger_time is None else float(trigger_time) - _ACS_TIME_UNIX_EPOCH
         results = self.analyze(
             light_curves, bin_method, snr_threshold, p0,
-            bkg_buffer, bkg_order, debug, plot_change_points,
+            bkg_buffer, bkg_order, debug, plot_change_points, t0, trigger,
         )
         if results is None:
             return -1, -1, -1, -1
@@ -259,8 +270,15 @@ class ACSDataAnalyzer:
         bkg_order=2,
         debug=False,
         plot_change_points=True,
+        t0=None,
+        trigger=None,
     ):
-        """Steps 1-5 on a dict ``panel -> TimeBins``. Returns None on failure."""
+        """Steps 1-5 on a dict ``panel -> TimeBins``. Returns None on failure.
+
+        ``t0``: time (ACS TIME, s) at the center of the debug plots; None
+        centers them as by default. ``trigger``: time (ACS TIME, s) drawn as a
+        green dashed line in the debug plots; None draws nothing.
+        """
         if bin_method not in BIN_METHODS:
             raise ValueError(f"bin_method must be one of: {', '.join(BIN_METHODS)}")
         panels = list(light_curves)
@@ -270,7 +288,7 @@ class ACSDataAnalyzer:
         d = sum(np.asarray(lc.counts, dtype=float) for lc in light_curves.values())
         lc_sum = TimeBins(d, first.lo_edges, first.hi_edges, first.exposure)
         if debug:
-            self._debug_light_curves(light_curves)
+            self._debug_light_curves(light_curves, t0, trigger)
 
         gaussian = self.likelihood == "gaussian"
 
@@ -300,7 +318,7 @@ class ACSDataAnalyzer:
                       f"{np.median(sigma_sum):.2f} counts/bin ({self.sigma_method}), "
                       f"sqrt(median counts) = {np.sqrt(np.median(d)):.2f}")
             self._debug_bayesian_blocks(lc_sum, bb, t90, t90_err, t90_window, signal_window,
-                                        plot_change_points)
+                                        plot_change_points, t0, trigger)
 
         # 3. Background of every panel. The whole signal window is excluded,
         #    not only the T90, so the burst tails do not enter the fit.
@@ -317,7 +335,7 @@ class ACSDataAnalyzer:
             return None
         b = sum(fit["bkg_counts"] for fit in bkg_fits.values())
         if debug:
-            self._debug_background(light_curves, bkg_fits, signal_window, bkg_buffer)
+            self._debug_background(light_curves, bkg_fits, signal_window, bkg_buffer, t0, trigger)
 
         # Background-only variance of each summed bin, used by the SNR:
         # Poisson b, or the Gaussian noise sigma^2 of the summed light curve.
@@ -342,7 +360,7 @@ class ACSDataAnalyzer:
         if debug:
             self._debug_selection(
                 lc_sum, b, selected, snr, significance, bin_method, snr_threshold,
-                t90_window, signal_window, var,
+                t90_window, signal_window, var, t0, trigger,
             )
 
         # 5. The same bins on every panel.
@@ -422,7 +440,7 @@ class ACSDataAnalyzer:
     # Debug output: one print and one figure per pipeline step
     # ------------------------------------------------------------------
 
-    def _debug_light_curves(self, light_curves):
+    def _debug_light_curves(self, light_curves, t_center=None, trigger=None):
         lc = next(iter(light_curves.values()))
         print("[1] Light curves")
         print(f"    {lc.size} bins, width {np.median(lc.exposure):.4g} s, "
@@ -430,48 +448,53 @@ class ACSDataAnalyzer:
         for p, panel_lc in light_curves.items():
             print(f"    {p}: {panel_lc.counts.sum():.0f} counts")
 
-        fig, axes, t0 = self._panel_grid("Step 1: panel light curves", lc)
+        fig, axes, t0 = self._panel_grid("Step 1: panel light curves", lc, t_center)
         for ax, (p, panel_lc) in zip(axes, light_curves.items()):
             _plot_rates(ax, panel_lc, t0, **_LC_STYLE)
+            _trigger_line(ax, trigger, t0)
             ax.set_title(p)
         _show(fig)
 
     def _debug_bayesian_blocks(self, lc_sum, bb, t90, t90_err, t90_window, signal_window,
-                               plot_change_points=True):
+                               plot_change_points=True, t_center=None, trigger=None):
         print("[2] Bayesian Blocks on the summed light curve")
         print(f"    {bb.bb_lightcurve.size} blocks")
         print(f"    signal window [{signal_window[0]:.3f}, {signal_window[1]:.3f}] s")
         print(f"    T90 window    [{t90_window[0]:.3f}, {t90_window[1]:.3f}] s")
         print(f"    T90 = {t90:.3f} s  (-{t90_err[0]:.3f} / +{t90_err[1]:.3f})")
 
-        fig, ax, t0 = _t90_axes(t90_window)
+        fig, ax, t0 = _t90_axes(t90_window, t_center)
         _signal_window_lines(ax, signal_window, t0)
         if plot_change_points:
             _change_points(ax, bb.bb_lightcurve, t0)
         _plot_rates(ax, lc_sum, t0, **_LC_STYLE, label="Summed counts")
         _plot_rates(ax, bb.bb_lightcurve, t0, color="red", lw=2, label="Bayesian blocks")
+        _trigger_line(ax, trigger, t0)
         ax.set_title("Step 2: Bayesian Blocks, T90 and signal window")
         ax.legend()
         _show(fig)
 
-    def _debug_background(self, light_curves, bkg_fits, signal_window, buffer):
+    def _debug_background(self, light_curves, bkg_fits, signal_window, buffer, t_center=None,
+                          trigger=None):
         print("[3] Background fit (bins outside the signal window +/- buffer)")
         for p, fit in bkg_fits.items():
             print(f"    {p}: {fit['mask_bkg'].sum()} bins in the fit, "
                   f"mean rate {fit['bkg_rate'].mean():.1f} counts/s")
 
         first = next(iter(light_curves.values()))
-        fig, axes, t0 = self._panel_grid("Step 3: background fit (grey = excluded)", first)
+        fig, axes, t0 = self._panel_grid("Step 3: background fit (grey = excluded)", first, t_center)
         for ax, (p, lc) in zip(axes, light_curves.items()):
             _plot_rates(ax, lc, t0, **_LC_STYLE)
             ax.plot(lc.centroids - t0, bkg_fits[p]["bkg_rate"], **_BKG_STYLE)
             ax.axvspan(signal_window[0] - buffer - t0, signal_window[1] + buffer - t0,
                        color="0.85", zorder=0)
+            _trigger_line(ax, trigger, t0)
             ax.set_title(p)
         _show(fig)
 
     def _debug_selection(self, lc_sum, b, selected, snr, significance, bin_method,
-                         snr_threshold, t90_window, signal_window, var=None):
+                         snr_threshold, t90_window, signal_window, var=None, t_center=None,
+                         trigger=None):
         rule = f"{bin_method} (SNR > {snr_threshold})" if bin_method == "snr_threshold" else bin_method
         d_sel = lc_sum.counts[selected].sum()
         b_sel = b[selected].sum()
@@ -489,11 +512,12 @@ class ACSDataAnalyzer:
             print(f"    {lc_sum.centroids[i]:>12.3f}{lc_sum.counts[i]:>12.1f}"
                   f"{b[i]:>12.1f}{bin_snr[i]:>10.2f}")
 
-        fig, ax, t0 = _t90_axes(t90_window)
+        fig, ax, t0 = _t90_axes(t90_window, t_center)
         _signal_window_lines(ax, signal_window, t0)
         _shade_bins(ax, lc_sum, selected, t0)
         _plot_rates(ax, lc_sum, t0, **_LC_STYLE, label="Summed counts")
         ax.plot(lc_sum.centroids - t0, b / lc_sum.exposure, **_BKG_STYLE, label="Summed background")
+        _trigger_line(ax, trigger, t0)
         ax.set_title(f"Step 4: {rule}, {selected.size} bins, SNR = {snr:.2f}")
         ax.legend()
         _show(fig)
@@ -515,14 +539,14 @@ class ACSDataAnalyzer:
         ax.legend()
         _show(fig)
 
-    def _panel_grid(self, title, lc):
-        """3 x 2 panel figure, time measured from the center of the light curve."""
-        t0 = 0.5 * (lc.lo_edges[0] + lc.hi_edges[-1])
+    def _panel_grid(self, title, lc, t_center=None):
+        """3 x 2 panel figure, time measured from t_center (default: light-curve center)."""
+        t0 = 0.5 * (lc.lo_edges[0] + lc.hi_edges[-1]) if t_center is None else t_center
         fig, axes = plt.subplots(3, 2, figsize=(12, 9), sharex=True)
         fig.suptitle(title)
         axes[0, 0].set_xlim(-30, 30)
         for ax in axes[-1]:
-            ax.set_xlabel("Time - window center [s]")
+            ax.set_xlabel("Time - T0 [s]")
         for ax in axes[:, 0]:
             ax.set_ylabel("Counts / s")
         return fig, axes.flatten(), t0
@@ -546,12 +570,12 @@ def _plot_rates(ax, lc, t0, **kwargs):
     ax.stairs(lc.rates, edges, baseline=None, **kwargs)
 
 
-def _t90_axes(t90_window):
-    """Figure centered on the T90 (+/- 5 s)."""
-    t0 = 0.5 * (t90_window[0] + t90_window[1])
+def _t90_axes(t90_window, t_center=None):
+    """Figure centered on t_center (default: T90 center), +/- 5 s."""
+    t0 = 0.5 * (t90_window[0] + t90_window[1]) if t_center is None else t_center
     fig, ax = plt.subplots(figsize=(10, 6))
     ax.set_xlim(-5, 5)
-    ax.set_xlabel("Time - T90 center [s]")
+    ax.set_xlabel("Time - T0 [s]")
     ax.set_ylabel("Counts / s")
     return fig, ax, t0
 
@@ -563,6 +587,12 @@ def _signal_window_lines(ax, signal_window, t0):
     pad = 1.0
     ax.set_xlim(min(-5.0, signal_window[0] - t0 - pad),
                 max(5.0, signal_window[1] - t0 + pad))
+
+
+def _trigger_line(ax, trigger, t0):
+    """Green dashed vertical line at the trigger time, if given."""
+    if trigger is not None:
+        ax.axvline(trigger - t0, ls="--", color="green", lw=1.5, label="Trigger")
 
 
 def _change_points(ax, lc_bayes, t0):
