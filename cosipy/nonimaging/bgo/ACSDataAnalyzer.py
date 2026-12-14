@@ -181,6 +181,7 @@ class ACSDataAnalyzer:
         bkg_buffer=1.0,
         bkg_order=2,
         debug=False,
+        plot_change_points=True,
     ):
         """Run the whole pipeline on one FITS file.
 
@@ -188,16 +189,44 @@ class ACSDataAnalyzer:
         counts as dicts panel -> value for the selected ``panels``, ready to
         be passed to the localizers. Returns ``-1, -1, -1, -1`` when the
         Bayesian Blocks or a background fit fail.
+
+        ``plot_change_points``: with ``debug=True``, draw a line at every
+        Bayesian-block change point in the Bayesian Blocks figure. False keeps
+        the blocks and drops the lines.
         """
         light_curves = self.read_fits(fits_path, panels)
         results = self.analyze(
             light_curves, bin_method, snr_threshold, p0,
-            bkg_buffer, bkg_order, debug,
+            bkg_buffer, bkg_order, debug, plot_change_points,
         )
         if results is None:
             return -1, -1, -1, -1
         t90_start_unix = _ACS_TIME_UNIX_EPOCH + results["t90_window"][0]
         return results["s_counts"], results["b_counts"], t90_start_unix, results
+
+    def plot_bayesian_blocks(self, results, change_points=True, save_path=None):
+        """Summed light curve and Bayesian blocks of ``results``.
+
+        ``results`` is the dict returned by ``analyze``. ``change_points``
+        draws a line at every block edge. The figure is shown, or saved to
+        ``save_path`` when given.
+        """
+        lc_sum = results["lc_sum"]
+        lc_bayes = results["bb"].bb_lightcurve
+        fig, ax = plt.subplots(figsize=(12, 5))
+        _plot_rates(ax, lc_sum, 0.0, color="0.65", label="Light curve")
+        _plot_rates(ax, lc_bayes, 0.0, color="C0", lw=2, label="Bayesian blocks")
+        if change_points:
+            _change_points(ax, lc_bayes, 0.0)
+        ax.set_xlabel("Time [s]")
+        ax.set_ylabel("Counts / s")
+        ax.legend()
+        if save_path is None:
+            _show(fig)
+        else:
+            fig.tight_layout()
+            fig.savefig(save_path)
+            plt.close(fig)
 
     def read_fits(self, fits_path, panels=PANEL_NAMES):
         """Step 1. One TimeBins light curve per panel, all on the same time grid.
@@ -229,6 +258,7 @@ class ACSDataAnalyzer:
         bkg_buffer=1.0,
         bkg_order=2,
         debug=False,
+        plot_change_points=True,
     ):
         """Steps 1-5 on a dict ``panel -> TimeBins``. Returns None on failure."""
         if bin_method not in BIN_METHODS:
@@ -269,7 +299,8 @@ class ACSDataAnalyzer:
                 print(f"[2] Gaussian likelihood: noise sigma of the summed light curve "
                       f"{np.median(sigma_sum):.2f} counts/bin ({self.sigma_method}), "
                       f"sqrt(median counts) = {np.sqrt(np.median(d)):.2f}")
-            self._debug_bayesian_blocks(lc_sum, bb, t90, t90_err, t90_window, signal_window)
+            self._debug_bayesian_blocks(lc_sum, bb, t90, t90_err, t90_window, signal_window,
+                                        plot_change_points)
 
         # 3. Background of every panel. The whole signal window is excluded,
         #    not only the T90, so the burst tails do not enter the fit.
@@ -405,7 +436,8 @@ class ACSDataAnalyzer:
             ax.set_title(p)
         _show(fig)
 
-    def _debug_bayesian_blocks(self, lc_sum, bb, t90, t90_err, t90_window, signal_window):
+    def _debug_bayesian_blocks(self, lc_sum, bb, t90, t90_err, t90_window, signal_window,
+                               plot_change_points=True):
         print("[2] Bayesian Blocks on the summed light curve")
         print(f"    {bb.bb_lightcurve.size} blocks")
         print(f"    signal window [{signal_window[0]:.3f}, {signal_window[1]:.3f}] s")
@@ -414,7 +446,8 @@ class ACSDataAnalyzer:
 
         fig, ax, t0 = _t90_axes(t90_window)
         _signal_window_lines(ax, signal_window, t0)
-        _change_points(ax, bb.bb_lightcurve, t0)
+        if plot_change_points:
+            _change_points(ax, bb.bb_lightcurve, t0)
         _plot_rates(ax, lc_sum, t0, **_LC_STYLE, label="Summed counts")
         _plot_rates(ax, bb.bb_lightcurve, t0, color="red", lw=2, label="Bayesian blocks")
         ax.set_title("Step 2: Bayesian Blocks, T90 and signal window")

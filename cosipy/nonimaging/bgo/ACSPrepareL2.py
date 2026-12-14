@@ -779,8 +779,10 @@ class ACSPrepareL2:
         t_min = edges[:-1] + time_start - mjd_ref_timestamp
         t_max = edges[1:] + time_start - mjd_ref_timestamp
         
-        deltas = t_max-t_min
-        
+        # One duration per bin, repeated for the six ASICs. The column
+        # format is 6D and read_fits uses the first entry of each row.
+        deltas = np.repeat((t_max - t_min)[:, None], 6, axis=1)
+
         n = len(t_min)
         
         date_obs = datetime.fromtimestamp(time_start).strftime("%Y-%m-%dT%H:%M:%S")
